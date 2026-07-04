@@ -64,4 +64,4 @@ jobs:
         if: steps.classify.outputs.unblocked == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow disable "tracker.yml"
+        run: gh workflow disable "tracker.yml" --repo "$GITHUB_REPOSITORY"
