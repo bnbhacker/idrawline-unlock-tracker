@@ -1,0 +1,67 @@
+name: idrawline-unlock-tracker
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      simulate_unblocked:
+        description: 'Skip the real check and simulate the account being unblocked (for testing)'
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch profile page
+        if: github.event.inputs.simulate_unblocked != 'true'
+        run: |
+          curl -s -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36" "https://x.com/idrawline" -o page.html -w "HTTP_CODE:%{http_code} SIZE:%{size_download}\n"
+
+      - name: Classify and notify
+        id: classify
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SIMULATE: ${{ github.event.inputs.simulate_unblocked }}
+        run: |
+          if [ "$SIMULATE" = "true" ]; then
+            echo "SIMULATED unblock (test run)."
+            UNBLOCKED=true
+          elif grep -a -qi '"unavailable_reason":"Suspended"' page.html; then
+            echo "Still suspended."
+            UNBLOCKED=false
+          else
+            SIZE=$(wc -c < page.html)
+            if [ "$SIZE" -lt 2000 ] || grep -a -qi "rate limit exceeded" page.html; then
+              echo "Inconclusive fetch, skipping."
+              UNBLOCKED=false
+            else
+              echo "Looks unblocked!"
+              UNBLOCKED=true
+            fi
+          fi
+
+          echo "unblocked=$UNBLOCKED" >> "$GITHUB_OUTPUT"
+
+          if [ "$UNBLOCKED" = "true" ]; then
+            if [ "$SIMULATE" = "true" ]; then
+              echo "ТЕСТ (не реальное событие, проверка полного пайплайна): аккаунт @idrawline разблокирован! https://x.com/idrawline" > msg.txt
+            else
+              echo "Аккаунт @idrawline разблокирован! https://x.com/idrawline" > msg.txt
+            fi
+            for i in $(seq 1 150); do
+              curl -s "https://api.telegram.org/bot$BOT_TOKEN/sendMessage" -d "chat_id=$CHAT_ID" --data-urlencode text@msg.txt > /dev/null
+              sleep 0.4
+            done
+          fi
+
+      - name: Disable this workflow (job done)
+        if: steps.classify.outputs.unblocked == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable "tracker.yml"
