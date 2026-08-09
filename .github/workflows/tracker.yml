@@ -17,34 +17,57 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - name: Fetch profile page
-        if: github.event.inputs.simulate_unblocked != 'true'
-        run: |
-          curl -s -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36" "https://x.com/idrawline" -o page.html -w "%{http_code}" > http_code.txt
-
-      - name: Classify and notify
+      - name: Check account status and notify
         id: classify
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SIMULATE: ${{ github.event.inputs.simulate_unblocked }}
         run: |
+          # x.com serves an empty JS shell to plain HTTP clients, so scraping the
+          # profile page can never see the account state. The fxtwitter API returns
+          # real JSON instead: code=200 + user object when the account is live,
+          # code=404 + reason="suspended" while it is banned.
+          check_once() {
+            HTTP_CODE=$(curl -s -o resp.json -w "%{http_code}" --max-time 30 \
+              -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" \
+              "https://api.fxtwitter.com/idrawline" || echo "000")
+            CODE=$(jq -r '.code // empty' resp.json 2>/dev/null)
+            REASON=$(jq -r '.reason // empty' resp.json 2>/dev/null)
+            SCREEN=$(jq -r '.user.screen_name // empty' resp.json 2>/dev/null | tr '[:upper:]' '[:lower:]')
+            echo "Fetch: HTTP=$HTTP_CODE code=$CODE reason=$REASON screen_name=$SCREEN" >&2
+            if [ "$CODE" = "200" ] && [ "$SCREEN" = "idrawline" ]; then
+              echo unblocked
+            elif [ "$REASON" = "suspended" ]; then
+              echo suspended
+            else
+              echo inconclusive
+            fi
+          }
+
           if [ "$SIMULATE" = "true" ]; then
             echo "SIMULATED unblock (test run)."
             UNBLOCKED=true
           else
-            HTTP_CODE=$(cat http_code.txt 2>/dev/null || echo "000")
-            SIZE=$(wc -c < page.html 2>/dev/null || echo 0)
-            echo "Fetch result: HTTP=$HTTP_CODE SIZE=$SIZE bytes"
-
-            if grep -a -qi '"unavailable_reason":"Suspended"' page.html; then
-              echo "Marker found: still suspended."
+            FIRST=$(check_once)
+            if [ "$FIRST" = "unblocked" ]; then
+              # The alert is one-shot (150 messages + self-disable), so a single
+              # API glitch must not trigger it: require a second confirmation.
+              echo "Positive result - re-checking in 20s to rule out an API glitch..."
+              sleep 20
+              SECOND=$(check_once)
+              if [ "$SECOND" = "unblocked" ]; then
+                echo "Confirmed twice: account is unblocked."
+                UNBLOCKED=true
+              else
+                echo "Second check returned '$SECOND' - not confirmed, staying quiet."
+                UNBLOCKED=false
+              fi
+            elif [ "$FIRST" = "suspended" ]; then
+              echo "Still suspended."
               UNBLOCKED=false
-            elif [ "$HTTP_CODE" = "200" ] && [ "$SIZE" -gt 5000 ] && grep -a -qi '"screen_name":"idrawline"' page.html && ! grep -a -qi "UserUnavailable" page.html; then
-              echo "Positive marker found: real profile data present, looks unblocked."
-              UNBLOCKED=true
             else
-              echo "No confident marker either way (HTTP=$HTTP_CODE SIZE=$SIZE) - treating as inconclusive, staying quiet."
+              echo "Inconclusive (API error or unexpected response) - staying quiet."
               UNBLOCKED=false
             fi
           fi
